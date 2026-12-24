@@ -2,16 +2,30 @@ local KEY_BLOCK = 0x46
 local PUNCH_RANGE, ITEM_RANGE, SKILL_RANGE, CHARGE_RANGE, THROW_RANGE = 10, 14, 20, 25, 60
 local PUNCH_WINDUP, ITEM_WINDUP = 0.205, 0.315
 local BLOCK_GAP = 0.025
-local PUNCH_LEAD, SKILL_LEAD = 0.14, 0.1
+local PUNCH_LEAD, SKILL_LEAD = 0.1, 0.1
 local SKILL_LATE, SKILL_GUESS = 0.4, 0.28
 local CHARGE_AT, THROW_RELEASE, THROW_SPEED = 0.7, 0.2, 60
-local SWORD_FROM, SWORD_UNTIL, SWORD_HOLD = 0.08, 0.17, 0.25
+local SWORD_UNTIL, SWORD_HOLD, SWORD_AIM, SWORD_REST, SWORD_SKILL = 0.17, 0.25, -0.17, 0.95, 0.12
 local SHRINE_SLASHES = 4.2
+local PUNCH_LANDS, PUNCH_LOOK, MY_PUNCH = 8.5, 14, 0.25
+local CHASE_LANDS, CHASE_REACH, CHASE_AIM = 0.365, 12, 0.6
+local PUNCH_AIM, EYE_STARTS = 0.3, 0.045
+local RISE_SPEED, RISE_OVER, BLOCK_NEAR = 8, 3, 7
 
 if type(_G.AD_STOP) == "function" then pcall(_G.AD_STOP) end
 
+local MEMORY, SAVE_EVERY, BAIT_REST, RETRY_EVERY = "autododge_learned.json", 10, 30, 6
+local saved = {}
+pcall(function() saved = isfile(MEMORY) and game:GetService("HttpService"):JSONDecode(readfile(MEMORY)) or {} end)
+if type(saved) ~= "table" then saved = {} end
 local function remembered(name, defaults)
-    local t = _G[name] or {}
+    local t = _G[name]
+    if not t then
+        t = {}
+        for k, v in pairs(type(saved[name]) == "table" and saved[name] or {}) do
+            if type(k) == "string" and (type(v) == "number" or type(v) == "table" and #v > 0) then t[k] = v end
+        end
+    end
     for k, v in pairs(defaults) do if t[k] == nil then t[k] = v end end
     _G[name] = t
     return t
@@ -20,17 +34,27 @@ end
 local hitTimes = remembered("AD_HITS", {
     ["Itadori|Crack|late"] = { 0.40 }, ["Itadori|Crack|early"] = { 0.458 }, ["Itadori|Startup|late"] = { 0.485 }, ["Itadori|StanceKick"] = { 0.35 },
     ["Gojo|LapseBlue|late"] = { 0.535 }, ["Gojo|Wind|early"] = { 0.506 }, ["Gojo|Teleport2|early"] = { 0.667 }, ["Hakari|Charge|early"] = { 0.702 },
-    ["Hakari|ReserveDoors"] = { 0.35 }, ["Hakari|FeverBreakerHold"] = { 0.52 }, ["Sukuna|DismantleHold"] = { 0.37 }, ["Chase"] = { 0.365 },
+    ["Hakari|StanceKick"] = { 0.36 }, ["Hakari|ReserveDoors"] = { 0.35 }, ["Hakari|FeverBreakerHold"] = { 0.52 }, ["Sukuna|DismantleHold"] = { 0.37 }, ["Chase"] = { 0.365 },
 })
 local reach = remembered("AD_REACH", {
     ["Gojo|LapseBlue|late"] = 46, ["Gojo|Wind|early"] = 46, ["Gojo|Teleport2|early"] = 37, ["Hakari|ReserveDoors"] = 26,
     ["Sukuna|DismantleHold"] = 30, ["Sukuna|silent"] = 37, ["Chase"] = 16,
 })
 local punchReach = remembered("AD_PUNCH", { ["Sukuna"] = 22.5 })
-local windups = remembered("AD_WINDUPS", {})
-local lead = _G.AD_LEAD or 0.07
+local windups = remembered("AD_PUNCH_TIMES", {})
+local outcomes = remembered("AD_OUTCOMES", {})
+local lead = math.max(0.02, math.min(0.12, _G.AD_BLOCK_LEAD or tonumber(saved.lead) or 0.078))
+local eyeLead = math.max(0.085, math.min(0.14, _G.AD_EYE_LEAD or tonumber(saved.eyeLead) or PUNCH_LEAD))
+local swordLead = math.max(0.07, math.min(0.12, _G.AD_SWORD_LEAD or tonumber(saved.swordLead) or 0.085))
+local swordReach = math.max(8.5, math.min(12, _G.AD_SWORD_REACH or tonumber(saved.swordReach) or 10.2))
+local dirty, savedAt, people, skips = false, 0, {}, {}
+local NO_COUNTER = { ["Hakari|StanceKick"] = true }
 local MARKERS = { "ReserveDoors", "FeverBreakerHold", "DismantleHold" }
-local NOISE = { Water = true, Dash = true, Feint = true, Fist = true, Swing = true, BodyPosition = true, GrabWeld = true }
+local NOISE = { Water = true, Dash = true, Feint = true, Fist = true, Swing = true, BodyPosition = true, GrabWeld = true,
+    RootAttachment = true, RootJoint = true, AlignPosition = true, Roll = true, Parkour = true, Impact = true, Break = true }
+
+local NOT_CUES = { Fist = true, Dash = true, Dodge = true, Feint = true, Water = true, Roll = true, Parkour = true, Impact = true, Break = true, Gain = true, Music = true,
+    Chase = true, GrabWeld = true, BodyPosition = true, AlignPosition = true, RootAttachment = true, RootJoint = true, RotationNPC = true }
 
 local lp = game:GetService("Players").LocalPlayer
 local SAVED = { counter = "AD_EYE", dodge = "AD_ENABLED", sword = "AD_SWORD" }
@@ -40,10 +64,12 @@ for id, name in pairs(SAVED) do on[id] = _G[name] ~= false end
 local count = { dodged = 0, blocked = 0, caught = 0, hit = 0 }
 local now, me, myRoot, myInfo, myPos, health
 local running, focused, conn, lastErr, lastHealth = true, true, nil, nil, nil
-local hurtNow, inDomain = false, false
+local hurtNow, caughtNow, wasCountering, wasSafe, myBleeds, inDomain = false, false, false, false, 0, false
 local holding, releaseAt = false, 0
 local guarding, guardNext = false, 0
-local press, swordTry, eye
+local press, swordTry, eye, whiffAt
+local marks, newMark = {}, nil
+local myPunchAt, myM1, frameTime, lastStep = nil, nil, 0.016, nil
 local eyeKey, eyeKeyUp, eyeNext = nil, nil, 0
 local shrineAt, shrineSeen, slashes, slashDamage, noBlockAt = nil, nil, 0, 0, nil
 local state, bullets, down = {}, {}, {}
@@ -262,6 +288,36 @@ local function learn(list, key, v, max)
     list[key] = t
     t[#t + 1] = v
     if #t > max then table.remove(t, 1) end
+    dirty = true
+end
+local function saveMemory()
+    if not dirty then return end
+    dirty, savedAt = false, tick()
+    pcall(function()
+        writefile(MEMORY, game:GetService("HttpService"):JSONEncode({ AD_HITS = hitTimes, AD_REACH = reach, AD_PUNCH = punchReach,
+            AD_PUNCH_TIMES = windups, AD_OUTCOMES = outcomes, lead = lead, eyeLead = eyeLead, swordLead = swordLead, swordReach = swordReach }))
+    end)
+end
+local function beatsCounter(key)
+    local fails, through = 0, 0
+    for i = #(outcomes[key] or {}), 1, -1 do
+        local r = outcomes[key][i]
+        if r == "caught" then break end
+        fails = fails + 1
+        if r == "through" then through = through + 1 end
+    end
+    return fails >= 3 or through >= 2
+end
+local function worthCountering(s, key, began)
+    if s.judged ~= began then
+        s.judged, s.worth = began, true
+        if beatsCounter(key) then
+            skips[key] = (skips[key] or 0) + 1
+            s.worth = skips[key] % RETRY_EVERY == 0
+            log(s.worth and "testing %s again" or "ignoring %s: it keeps failing", key)
+        end
+    end
+    return s.worth
 end
 local function learnHit(sig, v)
     if v < 0.05 or v > 0.9 then return end
@@ -322,13 +378,59 @@ local function stuck(forEye)
     return has(myInfo, "InSkill") and not (forEye and has(myInfo, "NoSprint"))
 end
 
+local function steadyCue(key)
+    local t = hitTimes[key]
+    if not t or #t == 0 then return nil end
+    local s, near = sorted(t), 0
+    local mid = s[math.ceil(#s / 2)]
+    for _, v in ipairs(s) do if math.abs(v - mid) < 0.06 then near = near + 1 end end
+    return near >= #s * 0.6 and mid >= 0.13 and mid or nil
+end
+local function listen(s, root, who, dist)
+    local present = {}
+    for _, k in ipairs(root:GetChildren()) do
+        local a, n = k.Address, k.Name
+        present[a] = true
+        if not s.heard[a] and not NOT_CUES[n] and not (n:find("Force$") or n:find("Hit") or n:find("^Ragdoll") or n:find("^Block")) then
+            n = n:gsub("%d+$", "")
+            local early = now - s.began < 0.05
+            if n ~= "" then
+                s.first = s.first or (early and n or "-")
+                s.heardCount[n] = (s.heardCount[n] or 0) + 1
+                if not early then
+                    local key = who .. "|" .. s.first .. ">" .. n .. s.heardCount[n]
+                    s.cues[#s.cues + 1] = { key, now }
+                    if not s.pressed and not s.swUsed and steadyCue(key) and (s.cued or not steadyCue(s.sig)) then
+                        s.skillAt, s.sig, s.skillDist, s.cued = now, key, dist, true
+                        s.due, s.dueDist, s.told, s.fUsed = nil, nil, nil, nil
+                    end
+                end
+            end
+        end
+    end
+    s.heard = present
+end
+local function learnCues(s)
+    if s.cuesDone then return end
+    s.cuesDone = true
+    for _, cue in ipairs(s.cues) do
+        local v = now - cue[2]
+        if v > 0.1 and v < 0.9 and cue[1] ~= s.sig then
+            if not hitTimes[cue[1]] then log("   learned a warning sound: %s, %.0fms before it lands", cue[1], v * 1000) end
+            learn(hitTimes, cue[1], v, 5)
+        end
+    end
+end
 local function trackSkill(c, root, info, flag, s, dist)
-    if flag then
+    if has(info, "Emote") then flag = nil end
+    if not flag then s.known = true end
+    if flag and s.known then
         local punch = has(info, "NoSprint")
         s.flagSeen = now
-        if not s.skillAt or (s.isSkill and punch) then
+        if not s.skillAt or s.isSkill == punch then
             s.skillAt, s.isSkill, s.skillDist, s.itemUse = now, not punch, dist, has(info, "Item")
             s.sig, s.due, s.dueDist, s.stance, s.kick, s.told, s.pressed, s.fUsed, s.hitMe = nil, nil, nil, nil, nil, nil, nil, nil, nil
+            s.began, s.heard, s.heardCount, s.cues, s.first, s.cued, s.cuesDone = now, s.sounds or {}, {}, {}, nil, false, false
         end
     elseif s.skillAt and (not s.isSkill or now - s.flagSeen > 0.08) then
         s.skillAt = nil
@@ -350,8 +452,12 @@ local function trackSkill(c, root, info, flag, s, dist)
         return false
     end
 
-    if age < 0.15 and not s.kick and has(info, "Counter") then s.stance = true end
-    if s.stance then
+    if s.sig ~= "Chase" and not s.itemUse then
+        listen(s, root, who, dist)
+        age = now - s.skillAt
+    end
+    if age < 0.15 and not s.kick and not s.cued and has(info, "Counter") then s.stance = true end
+    if s.stance and not s.cued then
         if not flag or has(info, "Counter") then return false end
         s.stance, s.kick, s.skillAt, s.sig, s.due, s.dueDist = nil, true, now, who .. "|StanceKick", nil, nil
         age = 0
@@ -372,9 +478,9 @@ local function trackSkill(c, root, info, flag, s, dist)
     local hit = hitTimeFor(s.sig)
 
     if not hit and (s.itemUse or has(info, "ItadoriCancel")) then return false end
-    s.due = hit and math.max(0, hit - SKILL_LEAD) or SKILL_GUESS
+    s.due = hit and math.max(0, hit - (me:GetAttribute("Moveset") == "Haruta" and SWORD_SKILL or SKILL_LEAD) - math.max(0, frameTime - 0.02)) or SKILL_GUESS
     if age >= s.due and not s.dueDist then s.dueDist = dist end
-    return flag ~= nil and age >= s.due and age < s.due + SKILL_LATE
+    return flag ~= nil and not has(info, "Knockback") and age >= s.due and age < s.due + SKILL_LATE
 end
 
 local function bodyOf(b)
@@ -403,7 +509,7 @@ local function incoming()
             local along = delta:Dot(dir)
             return along / speed, delta.Magnitude, math.sqrt(math.max(0, delta.Magnitude ^ 2 - along ^ 2))
         end)
-        if ok and eta and eta > 0 and eta < 0.5 and miss < 8 then return b.Name, dist, eta end
+        if ok and eta and eta > 0 and eta < 0.5 and miss < 8 then return string.format("%s, passing %.1f studs from you", b.Name, miss), dist, eta end
     end
 end
 
@@ -411,33 +517,44 @@ local function canPressF() return not holding and not iskeypressed(KEY_BLOCK) en
 local function pressF(c, expected, dist, what, isSkill)
     keypress(KEY_BLOCK)
     holding, releaseAt = true, expected + 0.08
-    press = { id = c.Address, at = now, expected = expected, dist = dist, what = what, isSkill = isSkill, health = health, inDomain = inDomain,
-        oldBlockHit = has(myRoot, "BlockHit"), oldBlock = has(myInfo, "Block") }
+    press = { form = formOf(c), id = c.Address, at = now, expected = expected, dist = dist, what = what, isSkill = isSkill, health = health, inDomain = inDomain, oldBlock = has(myInfo, "Block") }
+end
+local function findMarks()
+    local seen = {}
+    newMark = nil
+    for _, k in ipairs(myRoot:GetChildren()) do
+        local n = k.Name
+        if n == "Dodge" or n == "BlockHit" then
+            seen[k.Address] = true
+            if not marks[k.Address] and newMark ~= "Dodge" and not (n == "Dodge" and has(myInfo, "InDash")) then newMark = n end
+        end
+    end
+    marks = seen
 end
 local function judgePress()
     local p = press
     if not p then return end
-    local b = myInfo and myInfo:FindFirstChild("Block")
-    if b and not p.blockAt then
-        p.seen = p.seen or now
-        if b.Value > 0 then p.blockAt = b.Value end
-    end
+    if not p.seen and has(myInfo, "Block") then p.seen = now end
     if not p.result then
-        if has(myRoot, "Dodge") then p.result = "dodged"
+        if newMark == "Dodge" then p.result = "dodged"
         elseif p.inDomain then
-        elseif has(myRoot, "BlockHit") and now - p.at > 0.02 and not p.oldBlockHit then p.result = "blocked"
-        elseif health < p.health - 0.5 then p.result, p.hurtAt = "hit", now end
+        elseif newMark == "BlockHit" and now - p.at > 0.02 then p.result = "blocked"
+        elseif health < p.health - 0.5 then p.result = "hit" end
+        if p.result then p.struckAt = now end
     end
     if now < p.expected + 0.2 then return end
 
-    if p.result then count[p.result] = count[p.result] + 1 end
+    if p.result then count[p.result] = count[p.result] + 1
+    elseif not p.isSkill and p.form and p.dist > PUNCH_RANGE and (punchReach[p.form] or 99) < 20 then punchReach[p.form] = math.max(PUNCH_RANGE, punchReach[p.form] - 1) end
 
-    local gap = p.blockAt and p.hitAt and not p.oldBlock and p.hitAt - p.blockAt
-    if gap and p.result and gap > -0.1 and gap < 0.12 then lead = lead - math.max(-0.02, math.min(0.02, (gap - BLOCK_GAP) * 0.4)) end
-
-    if not gap and not p.isSkill and p.hurtAt and not p.seen and p.hurtAt - p.at < 0.09 then lead = lead + 0.012 end
+    local gap = p.seen and p.struckAt and not p.oldBlock and p.struckAt - p.seen
+    if not p.isSkill and p.struckAt then
+        if gap and p.result == "dodged" then lead = lead - math.max(-0.01, math.min(0.01, (gap - BLOCK_GAP) * 0.3))
+        elseif gap and p.result == "blocked" then lead = lead - math.max(0.004, math.min(0.02, (gap - BLOCK_GAP) * 0.4))
+        elseif p.result == "hit" and (not p.seen or gap and gap <= 0) and p.struckAt - p.at < 0.12 then lead = lead + 0.012 end
+    end
     lead = math.max(0.02, math.min(0.12, lead))
-    _G.AD_LEAD = lead
+    _G.AD_BLOCK_LEAD = lead
     log("F %s  (%s, dist %.1f)  gap %s  next lead %.0fms", p.result or "no contact", p.what, p.dist, gap and string.format("%.0fms", gap * 1000) or "?", lead * 1000)
     press = nil
     refresh()
@@ -451,21 +568,53 @@ local function eyeReady(skill)
     local last = skill:GetAttribute("LastUse")
     return type(last) ~= "number" or last <= 0 or os.time() - last > skill.Value
 end
-local function tryEye(reason, attacker, dist)
-    if not on.counter or eye or now < eyeNext or stuck(true) or has(myInfo, "Block") then return end
+local function eyeBlocked()
     local skill = eyeSkill()
-    if not skill or not eyeReady(skill) then return end
+    if not skill then return "no Eye Catching" end
+    if not eyeReady(skill) then return "on cooldown" end
+    if stuck(true) then return "you were stunned or mid-move" end
+    if has(myInfo, "Block") then return "you were blocking" end
+end
+local function tryEye(reason, attacker, dist)
+    if not on.counter or eye or now < eyeNext or eyeBlocked() then return end
+    local skill = eyeSkill()
     eyeKey = 0x30 + (skill:GetAttribute("Key") or 3)
     if iskeypressed(eyeKey) then return end
     keypress(eyeKey)
     eyeKeyUp, eyeNext = now + 0.06, now + 0.12
-    eye = { at = now, skill = skill, last = skill:GetAttribute("LastUse"), health = health, what = string.format("%s by %s, dist %.1f", reason, attacker, dist) }
+    eye = { at = now, skill = skill, last = skill:GetAttribute("LastUse"), health = health, key = reason, who = attacker, what = string.format("%s by %s, dist %.1f", reason, attacker, dist) }
     return true
+end
+local function learnFromEye(e, caught)
+    if e.key:find("^thrown") then return end
+    local late = e.hurt and (not e.up or e.hurt - e.up < 0.03)
+    local result = caught and "caught" or late and "late" or e.hurt and "through" or "missed"
+    if e.key ~= "punch" then
+        if result ~= "late" then learn(outcomes, e.key, result, 6) end
+        return
+    end
+    local margin = caught and e.up and e.caught - e.up
+    if late then eyeLead = eyeLead + 0.01
+    elseif margin and margin < 0.12 then eyeLead = eyeLead - math.max(-0.005, math.min(0.005, (margin - 0.04) * 0.2)) end
+    eyeLead = math.max(0.085, math.min(0.14, eyeLead))
+    _G.AD_EYE_LEAD, dirty = eyeLead, true
+    local who = people[e.who] or { results = {}, restUntil = 0 }
+    people[e.who] = who
+    local r = who.results
+    r[#r + 1] = result
+    if #r > 4 then table.remove(r, 1) end
+    local wasted = 0
+    for _, v in ipairs(r) do if v == "missed" then wasted = wasted + 1 end end
+    if wasted >= 2 then
+        who.results, who.restUntil = {}, now + BAIT_REST
+        log("%s keeps baiting: saving the counter for skills for %d seconds", e.who, BAIT_REST)
+    end
 end
 local function judgeEye()
     local e = eye
     if not e then return end
     local countering = has(myInfo, "Counter") or has(myInfo, "IFrame")
+    if has(myInfo, "Counter") and not e.up then e.up = now end
     if has(myInfo, "IFrame") and not e.caught then
         e.caught = now
         if e.track and e.track.skillAt ~= e.skillAt then e.sig = nil end
@@ -489,6 +638,7 @@ local function judgeEye()
         if e.sig and e.caught - e.started > 0.02 then learnHit(e.sig, e.caught - e.skillAt) end
     end
     log("EYE %s  (%s)  started after %.0fms", caught and "CAUGHT" or e.hurt and "HIT" or "missed", e.what, (e.started - e.at) * 1000)
+    learnFromEye(e, caught)
     eye = nil
 end
 
@@ -502,22 +652,112 @@ end
 local function judgeSword()
     local t = swordTry
     if not t then return end
-    if has(myInfo, "Counter") then t.up = true end
+    if has(myInfo, "Counter") and not t.up then t.up = now end
     local result = has(myInfo, "IFrame") and "dodged" or health < t.health - 1 and "hit"
     if not result and now - t.at <= 0.4 then return end
     if result then count[result] = count[result] + 1 end
+    local resting = whiffAt and t.at - whiffAt < SWORD_REST
+    local punch, margin = t.what:find("^punch") ~= nil, t.up and now - t.up
+    if punch and result == "dodged" and margin and margin < 0.12 then swordLead = swordLead - math.max(-0.005, math.min(0.005, (margin - 0.04) * 0.2))
+    elseif punch and result == "hit" and not t.up and not resting and now - t.at < 0.1 then swordLead = swordLead + 0.01
+    elseif punch and not result and t.up and t.dist > 9 then swordReach = math.max(8.5, swordReach - 0.25) end
+    swordLead = math.max(0.07, math.min(0.12, swordLead))
+    _G.AD_SWORD_LEAD, _G.AD_SWORD_REACH, dirty = swordLead, swordReach, true
+    if t.key and not (resting and not t.up) then learn(outcomes, t.key, result == "dodged" and "caught" or result == "hit" and t.up and now - t.up > 0.03 and "through" or "missed", 6) end
+    if result == "dodged" then whiffAt = nil elseif not result and t.up then whiffAt = t.at end
+    if result == "hit" and resting and not t.up then log("   that hit came while the last wasted dodge was recharging") end
     log("sword %s after %.0fms  (%s, dist %.1f)", result or t.up and "nothing landed" or "ignored by the game", (now - t.at) * 1000, t.what, t.dist)
     swordTry = nil
     refresh()
 end
-local function swordWatch(c, root, info, flag, s, skill)
+local function trackMyPunch()
+    local m1 = me:GetAttribute("LastM1")
+    if m1 ~= myM1 or not has(myInfo, "InSkill") or not has(myInfo, "NoSprint") then myM1, myPunchAt = m1, nil
+    elseif not myPunchAt then myPunchAt = now end
+end
+local function trackMotion(s, root)
+    local rel = root.Position - myPos
+    local path = s.path
+    if not path or now - path[#path].t > 0.3 then path = {} s.path, s.vel = path, nil end
+    path[#path + 1] = { t = now, rel = rel }
+    while path[2] and now - path[2].t >= 0.04 do table.remove(path, 1) end
+    local took = now - path[1].t
+    if took >= 0.03 then
+        local vel = (rel - path[1].rel) / took
+        s.vel = vel.Magnitude < 150 and vel or nil
+    end
+    return rel
+end
+local function longPunch(form) return form == "Sukuna" and punchReach[form] - 2.5 or nil end
+local function aimAt(root, rel)
+    local look = root.CFrame.LookVector
+    local size = math.sqrt((look.X ^ 2 + look.Z ^ 2) * (rel.X ^ 2 + rel.Z ^ 2))
+    return size > 0.01 and -(look.X * rel.X + look.Z * rel.Z) / size or 0
+end
+local function punchLands(s, info, flag, lastM1, rel)
+    if not flag or not has(info, "NoSprint") then return false, "cancelled" end
+    if lastM1 ~= s.m1 or has(info, "Stun") or has(info, "Knockback") then return false end
+    if myPunchAt and myPunchAt <= s.start and now - myPunchAt < MY_PUNCH and rel.Magnitude < PUNCH_LANDS then return false end
+    local left = math.max(0, s.start + windupFor(s.moveset) - now)
+    local dist = rel.Magnitude
+    local leaving = s.vel and dist > 0.5 and s.vel:Dot(rel / dist) or 0
+    if dist + leaving * left > (longPunch(s.form) or PUNCH_LANDS) then return false, "out of reach by the time it lands" end
+    return true
+end
+local function punchFake(s, root, rel)
+    if not s.feintBefore and has(root, "Feint") then return "cancelled" end
+    local who = on.dodge and people[s.name]
+    if who and now < who.restUntil then return "saving the counter, they keep baiting" end
+    if s.away then return "thrown facing away from you" end
+    if aimAt(root, rel) < PUNCH_AIM then return "not aimed at you" end
+    local left = math.max(0, s.start + windupFor(s.moveset) - now)
+    if s.vel and s.vel.Y > RISE_SPEED and rel.Y + s.vel.Y * left > RISE_OVER then return "jumping over you" end
+end
+
+local function chaseLands(s, root, rel)
+    local left = s.skillAt + CHASE_LANDS - now
+    if left < 0.03 then return false end
+    local there = s.vel and rel + s.vel * left or rel
+    if there.Magnitude > CHASE_REACH then return false end
+    local look = root.CFrame.LookVector
+    local ax, az, bx, bz = look.X, look.Z, -there.X, -there.Z
+    local size = math.sqrt((ax * ax + az * az) * (bx * bx + bz * bz))
+    return size > 0.01 and (ax * bx + az * bz) / size >= CHASE_AIM
+end
+
+local function newSound(s, root, name)
+    for _, k in ipairs(root:GetChildren()) do
+        if k.Name == name and not (s.sounds and s.sounds[k.Address]) then return true end
+    end
+    return false
+end
+local function swordWatch(c, root, info, flag, s, skill, rel)
     if not flag then s.swFlag = nil return end
-    if s.swFlag ~= flag.Address then s.swFlag, s.swAt, s.swUsed = flag.Address, now, false end
-    if s.swUsed then return end
+    if s.swFlag ~= flag.Address then s.swFlag, s.swAt, s.swUsed, s.swFar, s.swFeint = flag.Address, now, false, false, has(root, "Feint") end
     local punch, age = has(info, "NoSprint") and not has(info, "Item"), now - s.swAt
-    if punch and (age < SWORD_FROM or age > SWORD_UNTIL) or not punch and not skill then return end
-    local close, dist = threatens(root, punch and punchRange(formOf(c)) or reachOf(s.sig), punch and 5 or nil)
-    if close and swordPress((punch and "punch" or s.sig or "skill") .. " by " .. c.Name, dist) then s.swUsed = true end
+    if punch and s.swFar and hurtNow and age > 0.15 and age < 0.27 then
+        swordReach, s.swFar, dirty = math.min(12, swordReach + 0.5), false, true
+        log("   punches reach further than expected: dodging from %.1f studs", swordReach)
+    end
+    if s.swUsed then return end
+    local dist = rel.Magnitude
+    local leaving = s.vel and dist > 0.5 and s.vel:Dot(rel / dist) or 0
+    local close
+    if punch then
+        local windup = windupFor(c:GetAttribute("Moveset") or "none")
+        if age < windup - swordLead - math.max(0, frameTime - 0.02) or age > SWORD_UNTIL then return end
+        s.swFar = dist < PUNCH_LOOK and dist + leaving * math.max(0, windup - age) / 2 > (longPunch(formOf(c)) or swordReach)
+        close = dist < PUNCH_LOOK and not s.swFar and (dist < 2.5 or aimAt(root, rel) > SWORD_AIM) and (s.swFeint or not has(root, "Feint"))
+        if longPunch(formOf(c)) then close = threatens(root, longPunch(formOf(c)), 5) end
+    elseif not skill then return
+    elseif s.sig == "Chase" then
+        if newSound(s, root, "Fist") then s.swUsed = true return end
+        close = threatens(root, s.vel and 26 or 16, 2) and dist + leaving * 0.1 <= 14
+    else close = threatens(root, reachOf(s.sig)) and worthCountering(s, "sword " .. s.sig, s.skillAt) end
+    if close and swordPress((punch and "punch" or s.sig or "skill") .. " by " .. c.Name, dist) then
+        s.swUsed = true
+        if not punch and s.sig then swordTry.key = "sword " .. s.sig end
+    end
 end
 
 local function sureSig(s) return (s.skillDist < 12 or s.sig == "Chase") and s.sig or nil end
@@ -529,17 +769,31 @@ local function watch(c, root, active, swordless, eyeBusy)
     local flag = info and info:FindFirstChild("InSkill")
     local apart = (root.Position - myPos).Magnitude
     local dodging = active and on.dodge
-    if not s.start and flag and flag.Value == false and has(info, "NoSprint") and has(info, "NoJump") then
-        s.start, s.punchAt, s.m1, s.used, s.item, s.form = now, now, lastM1, false, has(info, "Item"), formOf(c)
+    s.name = c.Name
+    local rel = trackMotion(s, root)
+    if not s.start and s.known and flag and flag.Value == false and has(info, "NoSprint") and has(info, "NoJump") then
+        s.start, s.punchAt, s.m1, s.used, s.item, s.form, s.timed = now, now, lastM1, false, has(info, "Item"), formOf(c), false
         s.moveset = s.item and itemName(c) or c:GetAttribute("Moveset") or "none"
+        s.away, s.fake, s.feintBefore = not s.item and aimAt(root, rel) < 0, nil, has(root, "Feint")
     end
     local skill = trackSkill(c, root, info, flag, s, apart)
-    if swordless then swordWatch(c, root, info, flag, s, skill) end
+    if swordless then swordWatch(c, root, info, flag, s, skill, rel) end
 
+    if (hurtNow or newMark) and s.punchAt and not s.timed and apart < PUNCH_LOOK then
+        local took = now - s.punchAt
+        if took > (s.item and 0.2 or 0.14) and took < (s.item and 0.6 or 0.27) then
+            s.timed = true
+            learn(windups, s.moveset, took, 9)
+        end
+    end
     local punchAge = hurtNow and s.punchAt and not s.item and not s.isSkill and now - s.punchAt
     if punchAge and punchAge > 0.15 and punchAge < 0.27 and apart > punchRange(s.form) - 1 and apart < 40 and threatens(root, 40, 5) then
         punchReach[s.form] = apart + 2
         log("   %s punch can hit from %.0f studs", s.form, apart)
+    end
+    if (hurtNow or caughtNow) and s.skillAt and s.isSkill and s.cues and not s.itemUse and apart < 25 then
+        if caughtNow and swordless and not s.hitMe and s.sig and sureSig(s) then learnHit(s.sig, now - s.skillAt) s.hitMe = true end
+        learnCues(s)
     end
     if hurtNow and s.skillAt and s.isSkill and not s.hitMe and not s.start and now - s.skillAt < 0.9 then
         s.hitMe = true
@@ -563,22 +817,34 @@ local function watch(c, root, active, swordless, eyeBusy)
 
     local held, swing = s.start and now - s.start, false
     if held and s.item then swing = held >= windupFor(s.moveset) - SKILL_LEAD
-    elseif held then swing = held >= windupFor(s.moveset) - PUNCH_LEAD and held < windupFor(s.moveset) end
+    elseif held then swing = held >= windupFor(s.moveset) - eyeLead - math.max(0, frameTime - 0.02) and held < windupFor(s.moveset) - EYE_STARTS end
     if active and skill then
         local close, dist = threatens(root, reachOf(s.sig), s.sig == "Chase" and 2 or nil)
-        if close and tryEye(s.sig, c.Name, dist) then
+        local why = close and on.counter and not s.pressed and not s.told and eyeBlocked()
+        local lands = close and not NO_COUNTER[s.sig] and (s.sig ~= "Chase" or chaseLands(s, root, rel))
+        if close and NO_COUNTER[s.sig] and not why then why = "goes through the counter" end
+        if close and not lands and not why then why = "going to miss you" end
+        if lands and not why and not worthCountering(s, s.sig, s.skillAt) then lands, why = false, "the counter keeps failing on it" end
+        if lands and tryEye(s.sig, c.Name, dist) then
             s.pressed = true
             eye.sig, eye.skillAt, eye.track = sureSig(s), s.skillAt, s
         elseif on.counter and not s.pressed and not s.told and dist < 30 and now - s.skillAt > s.due + 0.1 then
             s.told = true
-            log("skipped %s by %s, dist %.1f%s", s.sig, c.Name, dist, close and "" or ": too far or facing away")
+            log("skipped %s by %s, dist %.1f%s", s.sig, c.Name, dist, not close and ": too far or facing away" or why and ": " .. why or "")
         end
     elseif active and swing then
-
-        local range = punchReach[s.form] and punchReach[s.form] - 2.5 or PUNCH_RANGE
+        local range = longPunch(s.form) or PUNCH_LOOK
         if s.item then range = held >= CHARGE_AT and CHARGE_RANGE or ITEM_RANGE end
         local close, dist = threatens(root, range, not s.item and 5 or nil)
-        if close then tryEye(s.item and s.moveset or "punch", c.Name, dist) end
+        if s.item then
+            if close and flag and not has(info, "Knockback") and worthCountering(s, s.moveset, s.start) then tryEye(s.moveset, c.Name, dist) end
+        else
+            local lands, why = punchLands(s, info, flag, lastM1, rel)
+            if lands then why = punchFake(s, root, rel) end
+            if close and lands and not why then
+                if tryEye("punch", c.Name, dist) then s.fake = nil end
+            elseif why and dist < PUNCH_LOOK and on.counter and not eye and not eyeBlocked() then s.fake = string.format("%s, dist %.1f: %s", c.Name, dist, why) end
+        end
     end
 
     local needFree = false
@@ -603,17 +869,19 @@ local function watch(c, root, active, swordless, eyeBusy)
 
     if not s.start then return needFree end
     held = now - s.start
-    if lastM1 ~= s.m1 then
-        if held >= 0.08 and held <= (s.item and 0.6 or 0.235) then learn(windups, s.moveset, held, 9) end
-        if press and press.id == c.Address and not press.isSkill and not press.hitAt then press.hitAt = lastM1 end
-        s.start = nil
+    if s.fake and (held >= windupFor(s.moveset) or not flag) then
+        if not eye then log("ignored punch by %s", s.fake) end
+        s.fake = nil
+    end
+    if lastM1 ~= s.m1 then s.start = nil
     elseif held > (s.item and 3 or 0.8) or (not flag and held > 0.05) then s.start = nil
     elseif dodging and not s.used and not press then
         local expected = s.start + windupFor(s.moveset)
 
         if now >= expected - lead and (now > expected or not stuck()) then
             s.used = true
-            local close, dist = threatens(root, swingRange, not s.item and 5 or nil)
+            local close, dist = threatens(root, swingRange, not s.item and BLOCK_NEAR or nil)
+            if not close and not s.item then close = threatens(root, PUNCH_LOOK, 5) and punchLands(s, info, flag, lastM1, rel) end
             if close and now <= expected and not eyeBusy and not (eye and not eye.started) and canPressF() then pressF(c, expected, dist, s.item and s.moveset or "punch", false) end
         end
     end
@@ -643,6 +911,8 @@ end
 
 local function step()
     now = tick()
+    if lastStep then frameTime = frameTime + (math.min(now - lastStep, 0.15) - frameTime) * 0.1 end
+    lastStep = now
     if holding and now >= releaseAt then release() end
     if eyeKeyUp and now >= eyeKeyUp then releaseEye() end
     local front = isrbxactive()
@@ -658,6 +928,19 @@ local function step()
     local hum = me and me:FindFirstChild("Humanoid")
     if not myRoot or not hum then release() releaseEye() press, eye, swordTry = nil, nil, nil return end
     myPos, health, myInfo = myRoot.Position, hum.Health, me:FindFirstChild("Info")
+    local lost = lastHealth and lastHealth - health or 0
+    local bleeds = 0
+    for _, k in ipairs(myRoot:GetChildren()) do if k.Name == "Bleed" then bleeds = bleeds + 1 end end
+    if me:GetAttribute("Moveset") == "Haruta" and bleeds > myBleeds and lost > 2.5 and lost < 3.5 then
+        for _, t in ipairs({ press or 0, swordTry or 0, eye or 0 }) do if t ~= 0 then t.health = t.health - lost end end
+        lost = 0
+    end
+    myBleeds = bleeds
+    local safe = has(myInfo, "IFrame")
+    caughtNow = safe and not wasSafe and wasCountering
+    wasSafe, wasCountering = safe, has(myInfo, "Counter")
+    trackMyPunch()
+    findMarks()
     judgePress()
     judgeEye()
     judgeSword()
@@ -666,7 +949,6 @@ local function step()
         shrineAt = nil
         if slashes > 0 then log("Shrine over: %d slashes, %.0f damage", slashes, slashDamage) end
     end
-    local lost = lastHealth and lastHealth - health or 0
     hurtNow = not inDomain and lost > 0.5
     lastHealth = health
 
@@ -684,6 +966,7 @@ local function step()
         if root and (root.Position - myPos).Magnitude < 60 and watch(c, root, active, swordless, eyeBusy) then needFree = true end
     end
     shrineBlock(active and on.dodge, needFree, lost)
+    if dirty and not eye and not press and now - savedAt > SAVE_EVERY then saveMemory() end
 end
 
 _G.AD_STOP = function()
@@ -693,6 +976,7 @@ _G.AD_STOP = function()
     releaseEye()
     if conn then pcall(function() conn:Disconnect() end) end
     menu.remove()
+    saveMemory()
     log("unloaded")
 end
 _G.AD_STATS = function()
